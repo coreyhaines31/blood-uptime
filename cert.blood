@@ -1,0 +1,74 @@
+/// Certificate expiry arithmetic. Pure functions, so tests can pin the clock.
+namespace uptime
+
+pub const SECONDS_PER_DAY: i64 = 86400
+
+/// How a certificate's expiry compares with the warning window.
+@derive(Copy, Eq, Show)
+pub enum CertState {
+    /// Expires after the warning window.
+    Ok,
+    /// Still valid, but expires within the warning window.
+    Expiring,
+    /// `not_after` is in the past.
+    Expired,
+}
+
+/// What the TLS probe learned about one HTTPS URL's leaf certificate.
+@derive(Eq, Show)
+pub struct CertInfo {
+    /// The leaf's notAfter, in Unix seconds.
+    pub not_after: i64
+    /// Whole days left, rounded down; negative once expired.
+    pub days_remaining: i64
+    pub state: CertState
+}
+
+/// Whole days from `now` until `not_after`, rounded toward negative infinity, so a certificate
+/// that expired one second ago has -1 days left, not 0.
+pub fn days_remaining(not_after: i64, now: i64) -> i64 {
+    let diff = not_after - now
+    let q = diff / SECONDS_PER_DAY
+    if diff % SECONDS_PER_DAY < 0 { q - 1 } else { q }
+}
+
+/// `Expired` once `now` is past `not_after`; `Expiring` when the time left is at most
+/// `warn_days` days; `Ok` otherwise.
+pub fn cert_state(not_after: i64, now: i64, warn_days: u64) -> CertState {
+    if not_after < now { return .Expired }
+    let left = not_after - now
+    if left <= warn_days.to_i64() * SECONDS_PER_DAY { .Expiring } else { .Ok }
+}
+
+pub fn cert_info(not_after: i64, now: i64, warn_days: u64) -> CertInfo {
+    CertInfo { not_after, days_remaining: days_remaining(not_after, now), state: cert_state(not_after, now, warn_days) }
+}
+
+/// Unix seconds as an RFC 3339 UTC timestamp, such as `2027-03-01T12:00:00Z`. Works for the
+/// whole X.509 range (years 1950 to 9999), past where `std.time.Timestamp` nanoseconds overflow.
+pub fn format_unix(secs: i64) -> str {
+    let days = days_remaining(secs, 0)
+    let tod = secs - days * SECONDS_PER_DAY
+    let out = std.time.format_date(std.time.civil_from_days(days))
+    out.push("T")
+    push_two(mut out, tod / 3600)
+    out.push(":")
+    push_two(mut out, tod % 3600 / 60)
+    out.push(":")
+    push_two(mut out, tod % 60)
+    out.push("Z")
+    out
+}
+
+priv fn push_two(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    std.text.push_i64(mut out, n)
+}
+
+pub fn cert_state_name(s: CertState) -> str {
+    match s {
+        .Ok => "ok",
+        .Expiring => "expiring",
+        .Expired => "expired",
+    }
+}
