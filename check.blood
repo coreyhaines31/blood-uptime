@@ -73,6 +73,11 @@ pub fn check_http(url: str, timeout_ms: u64) -> CheckResult needs { http.Client,
 pub fn describe_client_error(err: http.ClientError, url: str) -> str {
     match err {
         http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => "timed out (${phase_name(phase)})",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .Expired, .. }, .. } => "TLS: certificate expired",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => "TLS: certificate not trusted (unknown issuer)",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .HostnameMismatch, .. }, .. } => "TLS: certificate does not match the host name",
+        // Alerts 40, 70, 71 and 120 at hello time are what a TLS 1.2-only server sends.
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .Handshake, detail }, .. } => "TLS handshake failed (the server may not support TLS 1.3): $detail",
         _ => {
             let d = err.describe()
             let prefix = "GET $url: "

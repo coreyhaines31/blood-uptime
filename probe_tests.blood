@@ -18,37 +18,61 @@ priv fn mint(not_after: i64, now: i64) -> (Vec<u8>, Vec<u8>) fails { tls.CertWri
     (ca, leaf)
 }
 
-/// Answers one connection with a TLS 1.3 handshake presenting `leaf`, then closes.
-priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) needs { std.sys.Net } {
+/// Answers `count` connections with a TLS 1.3 handshake presenting `leaf`. A connection that
+/// then sends an HTTP request gets `200 OK`; one that hangs up after the handshake, as the probe
+/// does, gets nothing more.
+priv fn serve_tls(listener: std.os.Fd, leaf: Vec<u8>, count: u64) needs { std.sys.Net } {
     let key_pem = tls.p256_pkcs8_pem(LEAF_KEY) ?? return
     let identity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()).view_of(), key_pem.view_of(), ["localhost"]) ?? return
     let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] }) ?? return
-    let c = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { server.close(); return } }
+    for _i in 0..count {
+        let c = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        serve_tls_conn(c, server)
+        std.sys.Net.close_quiet(move c)
+    }
+    server.close()
+}
+
+priv fn serve_tls_conn(c: std.os.Fd, server: tls.TlsServer) needs { std.sys.Net } {
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let _ = try {
-        loop (hs: tls.ServerHandshake = server.handshake([7u8; 32])) {
+        let session: tls.Session = loop (hs: tls.ServerHandshake = server.handshake([7u8; 32])) {
             match hs.step(mut rx, mut tx)? {
-                tls.ServerProgress.Established { session, peer: _ } => {
-                    session.close_notify(mut tx)
-                    break
-                }
+                tls.ServerProgress.Established { session, peer: _ } => break session,
                 tls.ServerProgress.NeedMore { hs: waiting } => {
                     std.sys.Net.send(c, tx.view_of()) ?? ()
                     tx.clear()
-                    let n = std.sys.Net.recv_upto(c, mut rx, 16_640) ?? 0
-                    if n == 0 {
+                    if (std.sys.Net.recv_upto(c, mut rx, 16_640) ?? 0) == 0 {
                         let _ = waiting.abort()
-                        break
+                        return
                     }
                     continue(waiting)
                 }
             }
         }
+        std.sys.Net.send(c, tx.view_of()) ?? ()
+        tx.clear()
+        let plain = std.bytes.Bytes.new()
+        let asked = loop {
+            let got = try session.open(mut rx, mut plain, mut tx)
+            match got {
+                .Ok(.PeerClosed) => break false,
+                .Ok(.NeedMore) => {
+                    if (std.sys.Net.recv_upto(c, mut rx, 16_640) ?? 0) == 0 { break false }
+                },
+                .Ok(_) => if (plain.to_str() ?? "").contains("\r\n\r\n") { break true },
+                .Err(_) => break false,
+            }
+        }
+        if asked {
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            tx.reserve(tls.sealed_len(reply.len()))
+            let _ = session.seal(reply, mut tx)
+        }
+        session.close_notify(mut tx)
     }
     std.sys.Net.send(c, tx.view_of()) ?? ()
-    std.sys.Net.close_quiet(move c)
-    server.close()
 }
 
 /// Runs the probe against a loopback server presenting a leaf that expires at `not_after`.
@@ -65,7 +89,7 @@ priv fn probe_loopback(not_after: i64, trust_ca: bool) -> Result<i64, ProbeError
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) ?? 0
     scope {
-        let server = fork { serve_tls_once(listener, leaf) }
+        let server = fork { serve_tls(listener, leaf, 1) }
         let deadline = std.sys.Clock.now() + 5_000_000_000
         let got = try handshake_expiry(std.sys.SocketAddr.localhost(port), "localhost", move roots, deadline)
         let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
@@ -101,5 +125,57 @@ test "the probe times out against a server that never answers" {
         let deadline = std.sys.Clock.now() + 300_000_000
         let got = try handshake_expiry(std.sys.SocketAddr.localhost(port), "localhost", tls.TrustStore.new(), deadline)
         assert got == Result.Err(ProbeError { message: "timed out" })
+    }
+}
+
+// Nested because `std.sys.Host` already brings a `std.sys.TlsRoots`; the inner one replaces it.
+test "an HTTPS URL reports its status and the certificate a loopback server presents" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.TlsRoots.Test } {
+    provide { http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let not_after = now + 40 * SECONDS_PER_DAY + 60
+        let (ca, leaf) = mint(not_after, now)?
+        std.sys.TlsRoots.Test.set_der([ca])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (relaxed, strict): (CheckResult, CheckResult) = scope {
+            let server = fork { serve_tls(listener, leaf, 4) }
+            let a = check_url("https://localhost:$port/", Options { timeout_ms: 5000, warn_days: 14 })
+            let b = check_url("https://localhost:$port/", Options { timeout_ms: 5000, warn_days: 45 })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            (a, b)
+        }
+        assert relaxed.verdict == Verdict.Up && relaxed.status == .Some(200)
+        assert relaxed.cert == .Some(CertInfo { not_after, days_remaining: 40, state: .Ok })
+        assert relaxed.cert_error.is_none() && !relaxed.failed()
+        assert strict.cert == .Some(CertInfo { not_after, days_remaining: 40, state: .Expiring })
+        assert strict.failed()
+    }
+    }
+    }
+}
+
+test "an HTTPS URL with an expired certificate is down" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.TlsRoots.Test } {
+    provide { http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let (ca, leaf) = mint(now - 2 * SECONDS_PER_DAY, now)?
+        std.sys.TlsRoots.Test.set_der([ca])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let r = scope {
+            let server = fork { serve_tls(listener, leaf, 1) }
+            let r = check_url("https://localhost:$port/", Options { timeout_ms: 5000 })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            r
+        }
+        assert r.verdict == Verdict.Down && r.failed()
+        assert r.error == .Some("TLS: certificate expired")
+    }
+    }
     }
 }
