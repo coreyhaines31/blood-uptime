@@ -1,0 +1,77 @@
+namespace uptime
+
+// 2027-01-01T00:00:00Z.
+priv const NOW: i64 = 1798761600
+
+priv fn sample() -> Vec<CheckResult> {
+    [
+        CheckResult { url: "https://ok.test/", verdict: .Up, status: .Some(200), response_ms: .Some(41), cert: .Some(cert_info(NOW + 64 * SECONDS_PER_DAY, NOW, 14)) },
+        CheckResult { url: "https://soon.test/", verdict: .Up, status: .Some(301), response_ms: .Some(1234), cert: .Some(cert_info(NOW + SECONDS_PER_DAY + 5, NOW, 14)) },
+        CheckResult { url: "http://err.test/health", verdict: .ErrorStatus, status: .Some(503), response_ms: .Some(7) },
+        CheckResult { url: "https://gone.test/", verdict: .Down, error: .Some("timed out (Connect)") },
+        CheckResult { url: "https://old.test/", verdict: .Up, status: .Some(200), response_ms: .Some(12), cert: .Some(cert_info(NOW - 3 * SECONDS_PER_DAY, NOW, 14)) },
+        CheckResult { url: "https://odd.test/", verdict: .Up, status: .Some(200), response_ms: .Some(9), cert_error: .Some("no IPv4 address for odd.test") },
+    ]
+}
+
+test "the readable report has one aligned line per URL and a summary" {
+    let want: Vec<str> = [
+        "UP      200     41 ms  https://ok.test/  cert ok, expires 2027-03-06 (64 days)",
+        "UP      301   1234 ms  https://soon.test/  cert expiring, expires 2027-01-02 (1 day)",
+        "ERROR   503      7 ms  http://err.test/health",
+        "DOWN      -         -  https://gone.test/  timed out (Connect)",
+        "UP      200     12 ms  https://old.test/  cert expired, expired 2026-12-29",
+        "UP      200      9 ms  https://odd.test/  cert unreadable: no IPv4 address for odd.test",
+        "6 checked: 4 up, 1 error status, 1 down; 1 certificate expires within 14 days; 1 certificate expired",
+        "",
+    ]
+    assert render_text(sample(), 14) == std.text.join(want, "\n")
+}
+
+test "a clean run's summary lists only what happened" {
+    let ok: Vec<CheckResult> = [CheckResult { url: "http://a.test/", verdict: .Up, status: .Some(200), response_ms: .Some(3) }]
+    assert summary(ok, 14) == "1 checked: 1 up"
+    assert exit_status(ok) == 0
+}
+
+test "any down, error-status, expiring or expired URL makes the exit status 1" {
+    let all = sample()
+    assert exit_status(all) == 1
+    // Only the first and the unreadable-certificate results pass on their own.
+    for i in 0..all.len() {
+        let want: u8 = if i == 0 || i == 5 { 0 } else { 1 }
+        let one: Vec<CheckResult> = [all[i].clone()]
+        assert exit_status(one) == want
+    }
+    let none: Vec<CheckResult> = []
+    assert exit_status(none) == 0
+}
+
+test "the JSON report carries every field and marks each result" {
+    let o = Options { timeout_ms: 2500, warn_days: 14 }
+    let doc = render_json(sample(), o, NOW)
+    let c = std.json.Cursor.new(std.bytes.of_str(doc).view_of())
+    assert c.field("ok")?.as_bool()? == false
+    assert c.field("checked_at")?.as_str()? == "2027-01-01T00:00:00Z"
+    assert c.field("timeout_ms")?.as_u64()? == 2500
+    assert c.field("warn_days")?.as_u64()? == 14
+    let first = c.field("results")?.index(0)?
+    assert first.field("url")?.as_str()? == "https://ok.test/"
+    assert first.field("state")?.as_str()? == "up"
+    assert first.field("ok")?.as_bool()?
+    assert first.field("http_status")?.as_u64()? == 200
+    assert first.field("response_ms")?.as_u64()? == 41
+    first.field("error")?.as_null()?
+    assert first.field("cert")?.field("not_after")?.as_str()? == "2027-03-06T00:00:00Z"
+    assert first.field("cert")?.field("days_remaining")?.as_u64()? == 64
+    assert first.field("cert")?.field("state")?.as_str()? == "ok"
+    let down = c.field("results")?.index(3)?
+    assert down.field("state")?.as_str()? == "down" && !down.field("ok")?.as_bool()?
+    down.field("http_status")?.as_null()?
+    down.field("cert")?.as_null()?
+    assert down.field("error")?.as_str()? == "timed out (Connect)"
+    let expired = c.field("results")?.index(4)?
+    assert expired.field("cert")?.field("days_remaining")?.as_i64()? == -3
+    assert expired.field("cert")?.field("state")?.as_str()? == "expired"
+    assert c.field("results")?.index(5)?.field("cert_error")?.as_str()? == "no IPv4 address for odd.test"
+}
