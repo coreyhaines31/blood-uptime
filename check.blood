@@ -65,15 +65,28 @@ pub fn check_http(url: str, timeout_ms: u64) -> CheckResult needs { http.Client,
             resp.close_quiet()
             CheckResult { url: url.clone(), verdict: verdict_for_status(status), status: .Some(status), response_ms: .Some(ms) }
         },
-        .Err(err) => CheckResult { url: url.clone(), verdict: .Down, error: .Some(describe_client_error(err)) },
+        .Err(err) => CheckResult { url: url.clone(), verdict: .Down, error: .Some(describe_client_error(err, url)) },
     }
 }
 
 /// A short reason for the report, without the method and URL the report already shows.
-pub fn describe_client_error(err: http.ClientError) -> str {
+pub fn describe_client_error(err: http.ClientError, url: str) -> str {
     match err {
-        http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => "timed out (${phase})",
-        _ => err.describe(),
+        http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => "timed out (${phase_name(phase)})",
+        _ => {
+            let d = err.describe()
+            let prefix = "GET $url: "
+            if d.starts_with(prefix) { d[prefix.len()..d.len()].clone() } else { d }
+        },
+    }
+}
+
+priv fn phase_name(p: http.TimeoutPhase) -> str {
+    match p {
+        .Connect => "connect",
+        .Header => "waiting for headers",
+        .Idle => "idle",
+        .Total => "total",
     }
 }
 

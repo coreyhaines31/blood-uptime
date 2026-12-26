@@ -65,7 +65,7 @@ test "a loopback server's answers become up, error-status and timeout results" {
 
         let slow = results[4].clone()
         assert slow.verdict == Verdict.Down && slow.status.is_none() && slow.response_ms.is_none()
-        assert (slow.error ?? "").starts_with("timed out")
+        assert slow.error == .Some("timed out (total)")
         assert slow.failed()
     }
 }
@@ -77,7 +77,8 @@ test "a closed port and an unsupported scheme are down" {
         std.sys.Net.close_quiet(move listener)
         let refused = check_http("http://127.0.0.1:$port/", 1000)
         assert refused.verdict == Verdict.Down && refused.status.is_none()
-        assert refused.error is .Some(_)
+        let why = refused.error ?? ""
+        assert why.contains("Connection refused") && !why.starts_with("GET ")
 
         let ftp = check_http("ftp://127.0.0.1/", 1000)
         assert ftp.verdict == Verdict.Down
