@@ -1,0 +1,102 @@
+/// Checking one URL: the HTTP request and the result it produces.
+namespace uptime
+
+/// The overall answer for one URL.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Answered with a status below 400.
+    Up,
+    /// Answered, but with status 400 or above.
+    ErrorStatus,
+    /// No answer: bad URL, DNS, connect, TLS, or timeout failure.
+    Down,
+}
+
+/// Everything learned about one URL.
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub url: str
+    pub verdict: Verdict
+    /// The HTTP status, when the server answered.
+    pub status: Option<u16> = .None
+    /// Milliseconds from starting the request to the response headers, when it answered.
+    pub response_ms: Option<u64> = .None
+    /// Why the URL is down.
+    pub error: Option<str> = .None
+    /// The leaf certificate, for an HTTPS URL whose certificate could be read.
+    pub cert: Option<CertInfo> = .None
+    /// Why an HTTPS URL's certificate could not be read.
+    pub cert_error: Option<str> = .None
+}
+
+/// Whether the result should make the run exit non-zero.
+pub fn CheckResult.failed(r: CheckResult) -> bool {
+    if r.verdict != Verdict.Up { return true }
+    match r.cert {
+        .Some(c) => c.state != CertState.Ok,
+        .None => false,
+    }
+}
+
+pub fn is_https(url: str) -> bool { url.starts_with("https://") }
+
+priv fn has_supported_scheme(url: str) -> bool { url.starts_with("http://") || is_https(url) }
+
+/// Status codes 400 and up are errors; everything else, including redirects, is up.
+pub fn verdict_for_status(status: u16) -> Verdict {
+    if status >= 400 { .ErrorStatus } else { .Up }
+}
+
+/// Sends one GET to `url` and waits at most `timeout_ms` for each phase and the whole exchange.
+/// Redirects are not followed, so a 301 reports the redirect itself. The body is not read: the
+/// response time is the time to the response headers.
+pub fn check_http(url: str, timeout_ms: u64) -> CheckResult needs { http.Client, std.sys.Clock } {
+    if !has_supported_scheme(url) {
+        return CheckResult { url: url.clone(), verdict: .Down, error: .Some("URL must start with http:// or https://") }
+    }
+    let t = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let req = http.ClientRequest.get(url).with_timeout(t)
+    let timer = std.time.Timer.start()
+    let opened = try http.Client.open(req)
+    match opened {
+        .Ok(resp) => {
+            let ms = timer.elapsed_ms()
+            let status = resp.status
+            resp.close_quiet()
+            CheckResult { url: url.clone(), verdict: verdict_for_status(status), status: .Some(status), response_ms: .Some(ms) }
+        },
+        .Err(err) => CheckResult { url: url.clone(), verdict: .Down, error: .Some(describe_client_error(err, url)) },
+    }
+}
+
+/// A short reason for the report, without the method and URL the report already shows.
+pub fn describe_client_error(err: http.ClientError, url: str) -> str {
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => "timed out (${phase_name(phase)})",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .Expired, .. }, .. } => "TLS: certificate expired",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => "TLS: certificate not trusted (unknown issuer)",
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .HostnameMismatch, .. }, .. } => "TLS: certificate does not match the host name",
+        // Alerts 40, 70, 71 and 120 at hello time are what a TLS 1.2-only server sends.
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: .Handshake, detail }, .. } => "TLS handshake failed (the server may not support TLS 1.3): $detail",
+        _ => {
+            let d = err.describe()
+            let prefix = "GET $url: "
+            if d.starts_with(prefix) { d[prefix.len()..d.len()].clone() } else { d }
+        },
+    }
+}
+
+priv fn phase_name(p: http.TimeoutPhase) -> str {
+    match p {
+        .Connect => "connect",
+        .Header => "waiting for headers",
+        .Idle => "idle",
+        .Total => "total",
+    }
+}
+
+/// Plain `http://` and private addresses are allowed: checking an internal health endpoint or a
+/// service on this machine is a normal use of an uptime checker.
+pub fn fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}

@@ -1,0 +1,41 @@
+namespace uptime
+
+// 2027-01-01T00:00:00Z, computed independently: 20819 days after the epoch.
+priv const JAN1_2027: i64 = 1798761600
+
+test "days remaining rounds down and goes negative once expired" {
+    assert days_remaining(JAN1_2027 + 14 * SECONDS_PER_DAY, JAN1_2027) == 14
+    assert days_remaining(JAN1_2027 + 14 * SECONDS_PER_DAY - 1, JAN1_2027) == 13
+    assert days_remaining(JAN1_2027 + 1, JAN1_2027) == 0
+    assert days_remaining(JAN1_2027, JAN1_2027) == 0
+    assert days_remaining(JAN1_2027 - 1, JAN1_2027) == -1
+    assert days_remaining(JAN1_2027 - SECONDS_PER_DAY, JAN1_2027) == -1
+    assert days_remaining(JAN1_2027 - SECONDS_PER_DAY - 1, JAN1_2027) == -2
+}
+
+test "a certificate expiring exactly at the warning edge is expiring" {
+    let now = JAN1_2027
+    assert cert_state(now + 14 * SECONDS_PER_DAY + 1, now, 14) == CertState.Ok
+    assert cert_state(now + 14 * SECONDS_PER_DAY, now, 14) == CertState.Expiring
+    assert cert_state(now + 1, now, 14) == CertState.Expiring
+    assert cert_state(now, now, 14) == CertState.Expiring
+    assert cert_state(now - 1, now, 14) == CertState.Expired
+}
+
+test "a zero-day window only flags expired certificates" {
+    let now = JAN1_2027
+    assert cert_state(now + 1, now, 0) == CertState.Ok
+    assert cert_state(now - 1, now, 0) == CertState.Expired
+}
+
+test "expiry dates format as RFC 3339 UTC across the X.509 range" {
+    assert format_unix(0) == "1970-01-01T00:00:00Z"
+    assert format_unix(JAN1_2027) == "2027-01-01T00:00:00Z"
+    assert format_unix(JAN1_2027 - 1) == "2026-12-31T23:59:59Z"
+    // 2028-02-29T13:05:09Z: leap day.
+    assert format_unix(1835442309) == "2028-02-29T13:05:09Z"
+    // 1950-01-01T00:00:00Z, the earliest X.509 UTCTime.
+    assert format_unix(-631152000) == "1950-01-01T00:00:00Z"
+    // 9999-12-31T23:59:59Z, the "no well-defined expiration" GeneralizedTime.
+    assert format_unix(253402300799) == "9999-12-31T23:59:59Z"
+}

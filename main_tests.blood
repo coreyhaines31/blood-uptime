@@ -1,0 +1,31 @@
+namespace uptime
+
+test "URL files are read after the arguments, in order" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "# first file\nhttp://a.test/\n")?
+        std.sys.write_text("b.txt", "http://b.test/\n\nhttp://c.test/\n")?
+        let o = Options { urls: ["http://arg.test/"], files: ["a.txt", "b.txt"] }
+        assert collect_urls(o)? == ["http://arg.test/", "http://a.test/", "http://b.test/", "http://c.test/"]
+    }
+}
+
+test "a missing URL file or an empty list is a usage error" {
+    provide { std.sys.MemFs } {
+        let missing = try { let _ = collect_urls(Options { files: ["nope.txt"] })?; "" } catch { UsageError { message } => message }
+        assert missing.starts_with("cannot read URL file nope.txt: ")
+        std.sys.write_text("empty.txt", "# nothing yet\n\n")?
+        let empty = try { let _ = collect_urls(Options { files: ["empty.txt"] })?; "" } catch { UsageError { message } => message }
+        assert empty == "no URLs given"
+    }
+}
+
+test "an HTTPS URL that is down gets no certificate probe" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move listener)
+        let r = check_url("https://127.0.0.1:$port/", Options { timeout_ms: 1000 })
+        assert r.verdict == Verdict.Down
+        assert r.cert.is_none() && r.cert_error.is_none()
+    }
+}

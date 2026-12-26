@@ -1,0 +1,152 @@
+/// The readable report, the JSON report, and the exit status.
+namespace uptime
+
+/// The run's exit status: 0 when every URL passed, 1 when any failed.
+pub fn exit_status(results: Vec<CheckResult>) -> u8 {
+    for r in results {
+        if r.failed() { return 1 }
+    }
+    0
+}
+
+pub fn verdict_name(v: Verdict) -> str {
+    match v {
+        .Up => "up",
+        .ErrorStatus => "error",
+        .Down => "down",
+    }
+}
+
+/// One line per URL, then a summary line:
+///
+/// ```text
+/// UP      200    41 ms  https://example.com/  cert ok, expires 2027-03-01 (64 days)
+/// DOWN      -        -  https://b.test/  timed out (Connect)
+/// ```
+pub fn render_text(results: Vec<CheckResult>, warn_days: u64) -> str {
+    let out = ""
+    for r in results {
+        out.push(pad_right(verdict_name(r.verdict).upper(), 6))
+        out.push(pad_left(match r.status { .Some(s) => "$s", .None => "-" }, 5))
+        out.push(pad_left(match r.response_ms { .Some(ms) => "$ms ms", .None => "-" }, 10))
+        out.push("  ")
+        out.push(r.url)
+        if r.error is .Some(e) { out.push("  $e") }
+        if r.cert is .Some(c) {
+            let when = format_unix(c.not_after)
+            out.push("  cert ${cert_state_name(c.state)}, ")
+            if c.state == CertState.Expired {
+                out.push("expired ${when[0..10]}")
+            } else {
+                out.push("expires ${when[0..10]} (${days_phrase(c.days_remaining)})")
+            }
+        }
+        if r.cert_error is .Some(e) { out.push("  cert unreadable: $e") }
+        out.push("\n")
+    }
+    out.push(summary(results, warn_days))
+    out.push("\n")
+    out
+}
+
+/// `3 checked: 2 up, 1 down; 1 certificate expires within 14 days`
+pub fn summary(results: Vec<CheckResult>, warn_days: u64) -> str {
+    let up: u64 = 0
+    let errors: u64 = 0
+    let down: u64 = 0
+    let expiring: u64 = 0
+    let expired: u64 = 0
+    for r in results {
+        match r.verdict {
+            .Up => up += 1,
+            .ErrorStatus => errors += 1,
+            .Down => down += 1,
+        }
+        if r.cert is .Some(c) {
+            if c.state == CertState.Expiring { expiring += 1 }
+            if c.state == CertState.Expired { expired += 1 }
+        }
+    }
+    let out = "${results.len()} checked: $up up"
+    if errors > 0 { out.push(", $errors error status") }
+    if down > 0 { out.push(", $down down") }
+    if expiring > 0 { out.push("; ${count_phrase(expiring, "certificate expires", "certificates expire")} within ${count_phrase(warn_days, "day", "days")}") }
+    if expired > 0 { out.push("; ${count_phrase(expired, "certificate", "certificates")} expired") }
+    out
+}
+
+priv fn days_phrase(days: i64) -> str {
+    if days == 1 { "1 day" } else { "$days days" }
+}
+
+priv fn count_phrase(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _i in s.len()..width { out.push(" ") }
+    out.push(s)
+    out
+}
+
+@derive(std.Json)
+priv struct JsonCert {
+    not_after: str
+    days_remaining: i64
+    state: str
+}
+
+@derive(std.Json)
+priv struct JsonResult {
+    url: str
+    state: str
+    ok: bool
+    http_status: Option<u16>
+    response_ms: Option<u64>
+    error: Option<str>
+    cert: Option<JsonCert>
+    cert_error: Option<str>
+}
+
+@derive(std.Json)
+priv struct JsonReport {
+    ok: bool
+    checked_at: str
+    timeout_ms: u64
+    warn_days: u64
+    results: Vec<JsonResult>
+}
+
+/// The report as pretty-printed JSON. `ok` is the run's verdict (exit status 0); each result's
+/// `ok` says whether that URL passed. `checked_at` is Unix seconds formatted as RFC 3339.
+pub fn render_json(results: Vec<CheckResult>, options: Options, checked_at: i64) -> str {
+    let rows: Vec<JsonResult> = []
+    for r in results {
+        let cert: Option<JsonCert> = match r.cert {
+            .Some(c) => .Some(JsonCert { not_after: format_unix(c.not_after), days_remaining: c.days_remaining, state: cert_state_name(c.state) }),
+            .None => .None,
+        }
+        rows.push(JsonResult {
+            url: r.url.clone(),
+            state: verdict_name(r.verdict),
+            ok: !r.failed(),
+            http_status: r.status,
+            response_ms: r.response_ms,
+            error: r.error.clone(),
+            cert,
+            cert_error: r.cert_error.clone(),
+        })
+    }
+    let report = JsonReport { ok: exit_status(results) == 0, checked_at: format_unix(checked_at), timeout_ms: options.timeout_ms, warn_days: options.warn_days, results: rows }
+    let compact = std.json.encode(report)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    pretty.push("\n")
+    pretty
+}

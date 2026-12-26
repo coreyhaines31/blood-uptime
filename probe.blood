@@ -1,0 +1,130 @@
+/// Reading an HTTPS server's certificate expiry with a TLS 1.3 handshake of our own.
+///
+/// `http.Client` verifies the certificate but does not hand it back, so the probe opens a second
+/// connection, runs `pkg/tls`'s handshake, keeps the leaf's notAfter from `tls.PeerInfo`, and
+/// closes without sending a request.
+namespace uptime
+
+/// Why the certificate could not be read, phrased for the report.
+@derive(Eq, Show)
+pub struct ProbeError { pub message: str }
+
+/// The leaf certificate's notAfter, in Unix seconds, for an `https://` URL. Verifies the chain
+/// against the system trust store, as the HTTP check does, so a certificate the check would
+/// refuse cannot be read either.
+pub fn read_cert_expiry(url: str, timeout_ms: u64) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { ProbeError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let u = http.parse_url(url) catch { _ => fail ProbeError { message: "not a valid URL" } }
+    let addrs = http.HostLookup.resolve(u.host) catch { e => fail ProbeError { message: "DNS: ${e}" } }
+    let ip: u32 = loop (i: u64 = 0) {
+        if i >= addrs.len() { fail ProbeError { message: "no IPv4 address for ${u.host}" } }
+        if http.parse_ip(addrs[i]) is .Some(http.Ip.V4 { addr }) { break addr }
+        continue(i + 1)
+    }
+    let roots = tls.TrustStore.system() catch { e => fail ProbeError { message: "cannot load trust roots: ${e}" } }
+    handshake_expiry(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), u.port), u.host, move roots, deadline)?
+}
+
+/// Connects to `addr`, runs a TLS 1.3 client handshake for `host` against `roots`, and returns
+/// the verified leaf's notAfter. Gives up at `deadline_ns` on `std.sys.Clock.now()`.
+pub fn handshake_expiry(addr: std.sys.SocketAddr, host: str, move roots: tls.TrustStore, deadline_ns: u64) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { ProbeError } {
+    let server_name = tls.ServerName.parse(host) catch { _ => fail ProbeError { message: "not a valid TLS server name: $host" } }
+    let cfg = tls.ClientConfig { server_name, roots: move roots, alpn: ["http/1.1"] }
+    let seed_bytes = std.sys.Random.bytes(32) catch { e => fail ProbeError { message: "no randomness: ${e}" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_bytes[i] }
+    let fd = connect_before(addr, deadline_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open() catch { e => fail ProbeError { message: "poll: ${e}" } }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        e => fail ProbeError { message: "poll: ${e}" },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let outcome: Result<i64, ProbeError> = try {
+        loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move cfg, seed, std.sys.Clock.wall())) {
+            match hs.step(mut rx, mut tx)? {
+                tls.Progress.Established { session, peer } => {
+                    session.close_notify(mut tx)
+                    std.sys.Net.send(fd, tx.view_of()) ?? ()
+                    break .Ok(peer.not_after)
+                }
+                tls.Progress.NeedMore { hs: waiting } => {
+                    let sent = try std.sys.Net.send(fd, tx.view_of())
+                    tx.clear()
+                    if sent is .Err(e) {
+                        let _ = waiting.abort()
+                        break .Err(ProbeError { message: "send: ${e}" })
+                    }
+                    match read_before(fd, mut poll, mut events, mut rx, deadline_ns) {
+                        .Ok(true) => continue(waiting),
+                        .Ok(false) => {
+                            let _ = waiting.abort()
+                            break .Err(ProbeError { message: "connection closed during the TLS handshake" })
+                        }
+                        .Err(e) => {
+                            let _ = waiting.abort()
+                            break .Err(e.clone())
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        e => .Err(ProbeError { message: describe_tls_error(e) }),
+    }
+    // A failed step leaves its alert in `tx`: tell the server why we hung up.
+    if tx.len() > 0 { std.sys.Net.send(fd, tx.view_of()) ?? () }
+    match outcome {
+        .Ok(not_after) => not_after,
+        .Err(e) => fail e,
+    }
+}
+
+/// Dials `addr`, waiting no later than `deadline_ns`.
+priv fn connect_before(addr: std.sys.SocketAddr, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { ProbeError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail ProbeError { message: "timed out" } }
+    let left = deadline_ns - now
+    let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+    std.sys.Net.connect(addr, .Some(timeout)) catch {
+        e => {
+            if e.kind is std.sys.IoKind.TimedOut { fail ProbeError { message: "timed out" } }
+            fail ProbeError { message: "connect: ${e}" }
+        },
+    }
+}
+
+/// Waits for `fd` to be readable and appends what arrived to `rx`. `false` means the peer
+/// closed the connection.
+priv fn read_before(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut rx: std.bytes.Bytes, deadline_ns: u64) -> Result<bool, ProbeError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let waited = try http.poll.wait_until(mut poll, mut events, .Some(deadline_ns))
+    match waited {
+        .Ok(.Ready) => (),
+        .Ok(_) => return .Err(ProbeError { message: "timed out" }),
+        .Err(e) => return .Err(ProbeError { message: "poll: ${e}" }),
+    }
+    match try std.sys.Net.recv_upto(fd, mut rx, 16_640) {
+        .Ok(n) => .Ok(n > 0),
+        .Err(e) => .Err(ProbeError { message: "receive: ${e}" }),
+    }
+}
+
+/// Names a TLS failure the way an operator would look it up.
+pub fn describe_tls_error(e: tls.Error) -> str {
+    match e {
+        tls.Error.Cert { fault: tls.CertError.Expired, .. } => "certificate expired",
+        tls.Error.Cert { fault: tls.CertError.NotYetValid, .. } => "certificate not yet valid",
+        tls.Error.Cert { fault: tls.CertError.UnknownIssuer, .. } => "certificate not trusted (unknown issuer)",
+        tls.Error.Cert { fault, depth } => "certificate refused: ${fault} at depth ${depth}",
+        tls.Error.Alert { code, .. } => "server sent TLS alert $code (it may not support TLS 1.3)",
+        other => "TLS handshake failed: ${other}",
+    }
+}
