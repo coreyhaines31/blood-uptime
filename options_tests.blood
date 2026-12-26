@@ -1,0 +1,61 @@
+namespace uptime
+
+priv fn run_options(args: Vec<str>) -> Options fails { UsageError } {
+    match parse_args(args)? {
+        .Run { options } => options,
+        other => fail UsageError { message: "expected Run, got ${other}" },
+    }
+}
+
+priv fn usage_message(args: Vec<str>) -> str {
+    try { let _ = parse_args(args)?; "" } catch { UsageError { message } => message }
+}
+
+test "defaults apply when only URLs are given" {
+    let o = run_options(["https://a.test/", "http://b.test:8080/x"])?
+    assert o.urls == ["https://a.test/", "http://b.test:8080/x"]
+    assert o.files.is_empty()
+    assert o.timeout_ms == 10_000 && o.warn_days == 14 && !o.json
+}
+
+test "flags take separate or inline values and mix with URLs" {
+    let o = run_options(["--json", "a", "-t", "3", "--warn-days=30", "-f", "one.txt", "b", "--file=two.txt", "--timeout=250ms"])?
+    assert o.urls == ["a", "b"]
+    assert o.files == ["one.txt", "two.txt"]
+    assert o.timeout_ms == 250
+    assert o.warn_days == 30 && o.json
+}
+
+test "a double dash makes later dashed words URLs" {
+    let o = run_options(["--", "--json"])?
+    assert o.urls == ["--json"] && !o.json
+}
+
+test "help and version win wherever they appear" {
+    assert parse_args(["a", "--help"])? == Command.Help
+    assert parse_args(["-V", "--bogus"])? == Command.Version
+}
+
+test "bad command lines name the problem" {
+    assert usage_message(["--bogus"]) == "unknown option: --bogus"
+    assert usage_message(["--timeout"]) == "--timeout needs a value"
+    assert usage_message(["-w", "two"]) == "--warn-days must be a whole number of days, got 'two'"
+    assert usage_message(["--json=yes"]) == "--json takes no value"
+    assert usage_message(["-t", "0"]) == "--timeout must be more than zero"
+    assert usage_message(["-t", "0ms"]) == "--timeout must be more than zero"
+    assert usage_message(["-t", "1.5"]).starts_with("--timeout must be whole seconds")
+    assert usage_message(["-t", "86401"]) == "--timeout must be at most one day"
+    assert usage_message(["-t", "99999999999999999"]) == "--timeout must be at most one day"
+}
+
+test "timeouts are seconds unless they end in ms" {
+    assert parse_timeout_ms("5")? == 5000
+    assert parse_timeout_ms("5ms")? == 5
+    assert parse_timeout_ms("86400")? == 86_400_000
+}
+
+test "URL files skip blanks and comments and trim spaces" {
+    let text = "# production\nhttps://a.test/\n\n   http://b.test/  \r\n\t# staging\nhttps://c.test/health\n"
+    assert parse_url_list(text) == ["https://a.test/", "http://b.test/", "https://c.test/health"]
+    assert parse_url_list("").is_empty()
+}

@@ -1,0 +1,140 @@
+/// Command-line parsing and URL lists.
+namespace uptime
+
+pub const VERSION: str = "0.1.0"
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000
+pub const DEFAULT_WARN_DAYS: u64 = 14
+
+pub const HELP: str = """
+usage: blood-uptime [OPTIONS] [URL]...
+
+Checks each URL and reports its HTTP status, response time, and, for HTTPS,
+the TLS certificate's expiry date.
+
+Options:
+  -f, --file PATH        read URLs from PATH, one per line ('#' starts a comment);
+                         repeatable, and combines with URLs given as arguments
+  -t, --timeout TIME     per-URL time limit: seconds (10) or milliseconds (500ms);
+                         default 10
+  -w, --warn-days DAYS   fail when a certificate expires within DAYS days;
+                         default 14
+      --json             print the report as JSON
+  -h, --help             show this help
+  -V, --version          show the version
+
+Exit status:
+  0  every URL answered below 400 and no certificate is expired or expiring
+  1  a URL is down, answered 400 or above, or has an expired or expiring certificate
+  2  the command line or a URL file could not be read
+
+"""
+
+/// What to check and how.
+@derive(Eq, Show)
+pub struct Options {
+    /// URLs given as arguments, in order.
+    pub urls: Vec<str> = []
+    /// URL files to read, in order, after `urls`.
+    pub files: Vec<str> = []
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub warn_days: u64 = DEFAULT_WARN_DAYS
+    pub json: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Run { options: Options }
+    Help
+    Version
+}
+
+/// A command line or URL file that cannot be used, with the reason to show the user.
+@derive(Eq, Show)
+pub struct UsageError { pub message: str }
+
+/// Parses the arguments after the program name. `--flag=value` and `--flag value` both work,
+/// and `--` ends the options.
+pub fn parse_args(args: Vec<str>) -> Command fails { UsageError } {
+    let o = Options {}
+    let i: u64 = 0
+    let rest = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if rest || a == "-" || !a.starts_with("-") {
+            o.urls.push(a)
+            continue
+        }
+        if a == "--" {
+            rest = true
+            continue
+        }
+        let (name, inline) = split_flag(a)
+        if name == "-h" || name == "--help" { return .Help }
+        if name == "-V" || name == "--version" { return .Version }
+        if name == "--json" {
+            if inline.is_some() { fail UsageError { message: "--json takes no value" } }
+            o.json = true
+            continue
+        }
+        if !(name == "-f" || name == "--file" || name == "-t" || name == "--timeout" || name == "-w" || name == "--warn-days") {
+            fail UsageError { message: "unknown option: $name" }
+        }
+        let value = match inline {
+            .Some(v) => v,
+            .None => {
+                if i >= args.len() { fail UsageError { message: "$name needs a value" } }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if name == "-f" || name == "--file" {
+            o.files.push(value)
+        } else if name == "-t" || name == "--timeout" {
+            o.timeout_ms = parse_timeout_ms(value)?
+        } else {
+            o.warn_days = std.num.parse_u64(value) catch {
+                _ => fail UsageError { message: "--warn-days must be a whole number of days, got '$value'" },
+            }
+        }
+    }
+    .Run { options: o }
+}
+
+/// `--name=value` splits at the first `=`; anything else has no inline value.
+priv fn split_flag(a: str) -> (str, Option<str>) {
+    if a.starts_with("--") {
+        let at = a.find("=") ?? a.len()
+        if at < a.len() {
+            return (a[0..at].clone(), .Some(a[at + 1..a.len()].clone()))
+        }
+    }
+    (a.clone(), .None)
+}
+
+/// `5` is five seconds and `500ms` is half a second. Zero is refused: it would disable the limit.
+pub fn parse_timeout_ms(value: str) -> u64 fails { UsageError } {
+    let ms_suffix = value.ends_with("ms")
+    let digits = if ms_suffix { value[0..value.len() - 2].clone() } else { value.clone() }
+    let n = std.num.parse_u64(digits) catch {
+        _ => fail UsageError { message: "--timeout must be whole seconds (10) or milliseconds (500ms), got '$value'" },
+    }
+    if n == 0 { fail UsageError { message: "--timeout must be more than zero" } }
+    // One day is far past any useful limit and keeps the arithmetic below from overflowing.
+    if n > 86_400_000 || (!ms_suffix && n > 86_400) { fail UsageError { message: "--timeout must be at most one day" } }
+    let ms = if ms_suffix { n } else { n * 1000 }
+    ms
+}
+
+/// The URLs in a URL file: one per line, surrounding spaces trimmed, blank lines and lines
+/// starting with `#` skipped.
+pub fn parse_url_list(text: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        urls.push(t)
+    }
+    urls
+}
