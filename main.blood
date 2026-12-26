@@ -1,0 +1,67 @@
+/// blood-uptime: checks URLs and reports status, response time, and certificate expiry.
+namespace uptime
+
+/// Exit status for a command line or URL file that cannot be used.
+pub const EXIT_USAGE: u8 = 2
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        run(std.os.args())
+    }
+}
+
+/// Runs the whole program on `args` (without the program name) and returns the exit status.
+pub fn run(args: Vec<str>) -> u8
+    needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let parsed = try { parse_args(args)? } catch { UsageError { message } => return usage_error(message) }
+    let options = match parsed {
+        .Help => return print_out(HELP),
+        .Version => return print_out("blood-uptime $VERSION\n"),
+        .Run { options } => options,
+    }
+    let urls = try { collect_urls(options)? } catch { UsageError { message } => return usage_error(message) }
+    let checked_at = std.time.wall_ns() / 1_000_000_000
+    let results: Vec<CheckResult> = []
+    for url in urls {
+        results.push(check_url(url, options))
+    }
+    let report = if options.json { render_json(results, options, checked_at) } else { render_text(results, options.warn_days) }
+    let _ = print_out(report)
+    exit_status(results)
+}
+
+/// The URLs from the arguments, then from each `--file` in order.
+pub fn collect_urls(options: Options) -> Vec<str> needs { std.sys.Fs } fails { UsageError } {
+    let urls = options.urls.clone()
+    for path in options.files {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail UsageError { message: "cannot read URL file $path: ${kind}" },
+            std.Malformed { .. } => fail UsageError { message: "URL file $path is not UTF-8 text" },
+        }
+        for u in parse_url_list(text) { urls.push(u.clone()) }
+    }
+    if urls.is_empty() { fail UsageError { message: "no URLs given" } }
+    urls
+}
+
+/// The HTTP check, then, for an HTTPS URL that answered, the certificate probe.
+pub fn check_url(url: str, options: Options) -> CheckResult
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r = check_http(url, options.timeout_ms)
+    if r.verdict == Verdict.Down || !is_https(url) { return r }
+    match try read_cert_expiry(url, options.timeout_ms) {
+        .Ok(not_after) => r.cert = .Some(cert_info(not_after, std.time.wall_ns() / 1_000_000_000, options.warn_days)),
+        .Err(ProbeError { message }) => r.cert_error = .Some(message),
+    }
+    r
+}
+
+priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+    0
+}
+
+priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-uptime: $message\nRun 'blood-uptime --help' for usage.")
+    EXIT_USAGE
+}
