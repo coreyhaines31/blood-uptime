@@ -1,0 +1,103 @@
+namespace uptime
+
+/// Canned replies for the loopback server, chosen by request path.
+priv fn canned_reply(path: str) -> str {
+    match path {
+        "/ok" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        "/moved" => "HTTP/1.1 301 Moved Permanently\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "/missing" => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "/broken" => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }
+}
+
+/// Reads a request up to the blank line that ends its headers and returns its path.
+priv fn read_request_path(c: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(c, mut buf, 4096)? == 0 { break }
+        let text = buf.to_str() ?? ""
+        if text.contains("\r\n\r\n") { break }
+    }
+    let text = buf.to_str() ?? ""
+    let words = text.split(" ")
+    if words.len() < 2 { return "" }
+    words[1].clone()
+}
+
+/// Answers `count` connections one at a time. `/slow` waits `slow_ms` before answering, so a
+/// client with a shorter timeout gives up first.
+priv fn serve(listener: std.os.Fd, count: u64, slow_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    for _i in 0..count {
+        let c = std.sys.Net.accept(listener) ?? return
+        let path = read_request_path(c) ?? ""
+        if path == "/slow" { std.time.sleep(std.time.millis(slow_ms)) }
+        std.sys.Net.send(c, canned_reply(path)) ?? ()
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+test "a loopback server's answers become up, error-status and timeout results" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:$port"
+        let results: Vec<CheckResult> = scope {
+            let server = fork { serve(listener, 5, 1500) }
+            let rs: Vec<CheckResult> = []
+            for path in ["/ok", "/moved", "/missing", "/broken", "/slow"] {
+                rs.push(check_http("$base$path", 300))
+            }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            rs
+        }
+
+        let ok = results[0].clone()
+        assert ok.verdict == Verdict.Up && ok.status == .Some(200) && ok.error.is_none()
+        assert ok.response_ms is .Some(_)
+        assert !ok.failed()
+
+        assert results[1].verdict == Verdict.Up && results[1].status == .Some(301)
+        assert results[2].verdict == Verdict.ErrorStatus && results[2].status == .Some(404)
+        assert results[2].failed()
+        assert results[3].verdict == Verdict.ErrorStatus && results[3].status == .Some(503)
+
+        let slow = results[4].clone()
+        assert slow.verdict == Verdict.Down && slow.status.is_none() && slow.response_ms.is_none()
+        assert (slow.error ?? "").starts_with("timed out")
+        assert slow.failed()
+    }
+}
+
+test "a closed port and an unsupported scheme are down" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move listener)
+        let refused = check_http("http://127.0.0.1:$port/", 1000)
+        assert refused.verdict == Verdict.Down && refused.status.is_none()
+        assert refused.error is .Some(_)
+
+        let ftp = check_http("ftp://127.0.0.1/", 1000)
+        assert ftp.verdict == Verdict.Down
+        assert ftp.error == .Some("URL must start with http:// or https://")
+    }
+}
+
+test "status codes below 400 are up" {
+    assert verdict_for_status(200) == Verdict.Up
+    assert verdict_for_status(204) == Verdict.Up
+    assert verdict_for_status(399) == Verdict.Up
+    assert verdict_for_status(400) == Verdict.ErrorStatus
+    assert verdict_for_status(599) == Verdict.ErrorStatus
+}
+
+test "an expiring certificate fails an otherwise healthy result" {
+    let r = CheckResult { url: "https://a.test/", verdict: .Up, status: .Some(200) }
+    assert !r.failed()
+    r.cert = .Some(CertInfo { not_after: 0, days_remaining: 3, state: .Expiring })
+    assert r.failed()
+    r.cert = .Some(CertInfo { not_after: 0, days_remaining: 90, state: .Ok })
+    assert !r.failed()
+}
