@@ -146,7 +146,7 @@ pub fn render_json(results: Vec<CheckResult>, options: Options, checked_at: i64)
     }
     let report = JsonReport { ok: exit_status(results) == 0, checked_at: format_unix(checked_at), timeout_ms: options.timeout_ms, warn_days: options.warn_days, results: rows }
     let compact = std.json.encode(report)
-    let pretty = std.json.format_pretty(compact.clone()) ?? compact
+    let pretty = std.json.format_pretty(compact) ?? compact
     pretty.push("\n")
     pretty
 }

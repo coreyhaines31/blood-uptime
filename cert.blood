@@ -15,7 +15,7 @@ pub enum CertState {
 }
 
 /// What the TLS probe learned about one HTTPS URL's leaf certificate.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct CertInfo {
     /// The leaf's notAfter, in Unix seconds.
     pub not_after: i64

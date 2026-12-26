@@ -23,7 +23,7 @@ priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) needs { std.sys.Net }
     let key_pem = tls.p256_pkcs8_pem(LEAF_KEY) ?? return
     let identity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()).view_of(), key_pem.view_of(), ["localhost"]) ?? return
     let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] }) ?? return
-    let c = std.sys.Net.accept(listener) catch { _ => { server.close(); return } }
+    let c = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { server.close(); return } }
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let _ = try {
