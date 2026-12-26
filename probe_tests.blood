@@ -1,0 +1,105 @@
+/// The TLS probe against a loopback TLS 1.3 server presenting certificates minted here, so the
+/// expiry it reads is one the test chose. Nothing leaves the machine.
+namespace uptime
+
+priv const CA_KEY: [u8; 32] = [0x11; 32]
+priv const LEAF_KEY: [u8; 32] = [0x22; 32]
+priv const CA_SERIAL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const LEAF_SERIAL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+priv fn at_secs(secs: i64) -> std.time.Timestamp { std.time.Timestamp { ns: secs * 1_000_000_000 } }
+
+/// A test CA and a `localhost` leaf it signed that expires at `not_after` (Unix seconds).
+priv fn mint(not_after: i64, now: i64) -> (Vec<u8>, Vec<u8>) fails { tls.CertWriteError } {
+    let ca_validity = tls.CertValidity { not_before: at_secs(now - 30 * SECONDS_PER_DAY), not_after: at_secs(now + 3650 * SECONDS_PER_DAY) }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "blood-uptime test CA", key: CA_KEY, serial: CA_SERIAL, validity: ca_validity })?
+    let leaf_validity = tls.CertValidity { not_before: at_secs(now - 30 * SECONDS_PER_DAY), not_after: at_secs(not_after) }
+    let leaf = tls.cert_leaf_p256("localhost", leaf_validity, ca.view_of(), CA_KEY, LEAF_KEY, LEAF_SERIAL)?
+    (ca, leaf)
+}
+
+/// Answers one connection with a TLS 1.3 handshake presenting `leaf`, then closes.
+priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) needs { std.sys.Net } {
+    let key_pem = tls.p256_pkcs8_pem(LEAF_KEY) ?? return
+    let identity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()).view_of(), key_pem.view_of(), ["localhost"]) ?? return
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] }) ?? return
+    let c = std.sys.Net.accept(listener) catch { _ => { server.close(); return } }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let _ = try {
+        loop (hs: tls.ServerHandshake = server.handshake([7u8; 32])) {
+            match hs.step(mut rx, mut tx)? {
+                tls.ServerProgress.Established { session, peer: _ } => {
+                    session.close_notify(mut tx)
+                    break
+                }
+                tls.ServerProgress.NeedMore { hs: waiting } => {
+                    std.sys.Net.send(c, tx.view_of()) ?? ()
+                    tx.clear()
+                    let n = std.sys.Net.recv_upto(c, mut rx, 16_640) ?? 0
+                    if n == 0 {
+                        let _ = waiting.abort()
+                        break
+                    }
+                    continue(waiting)
+                }
+            }
+        }
+    }
+    std.sys.Net.send(c, tx.view_of()) ?? ()
+    std.sys.Net.close_quiet(move c)
+    server.close()
+}
+
+/// Runs the probe against a loopback server presenting a leaf that expires at `not_after`.
+/// `trust_ca` decides whether the probe's trust store holds the CA that signed it.
+priv fn probe_loopback(not_after: i64, trust_ca: bool) -> Result<i64, ProbeError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let (ca, leaf) = mint(not_after, now) catch { e => return .Err(ProbeError { message: "mint: ${e}" }) }
+    let roots = tls.TrustStore.new()
+    if trust_ca { roots.insert_der(ca.view_of()) ?? () }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) catch {
+        e => return .Err(ProbeError { message: "listen: ${e}" }),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    scope {
+        let server = fork { serve_tls_once(listener, leaf) }
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        let got = try handshake_expiry(std.sys.SocketAddr.localhost(port), "localhost", move roots, deadline)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+        got
+    }
+}
+
+test "the probe reads the expiry of a certificate a loopback server presents" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let not_after = now + 10 * SECONDS_PER_DAY + 3600
+        let got = probe_loopback(not_after, true)
+        assert got == Result.Ok(not_after)
+        let info = cert_info(not_after, now, 14)
+        assert info.days_remaining == 10 && info.state == CertState.Expiring
+        assert cert_info(not_after, now, 7).state == CertState.Ok
+    }
+}
+
+test "the probe reports an expired or untrusted certificate instead of a date" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let now = std.time.wall_ns() / 1_000_000_000
+        assert probe_loopback(now - SECONDS_PER_DAY, true) == Result.Err(ProbeError { message: "certificate expired" })
+        assert probe_loopback(now + 90 * SECONDS_PER_DAY, false) == Result.Err(ProbeError { message: "certificate not trusted (unknown issuer)" })
+    }
+}
+
+test "the probe times out against a server that never answers" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = std.sys.Clock.now() + 300_000_000
+        let got = try handshake_expiry(std.sys.SocketAddr.localhost(port), "localhost", tls.TrustStore.new(), deadline)
+        assert got == Result.Err(ProbeError { message: "timed out" })
+    }
+}
